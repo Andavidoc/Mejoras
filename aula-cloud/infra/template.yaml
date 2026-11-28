@@ -1,0 +1,544 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+
+Description: >
+  Aula Cloud - Proyecto Final Cloud Computing (UDEA 2026).
+  Plataforma educativa serverless: frontend estatico en S3 + CloudFront (OAC), API Gateway HTTP API
+  con una funcion Lambda, DynamoDB, observabilidad en CloudWatch (LogGroup, Alarma y Dashboard),
+  VPC con subred publica y una instancia EC2 como evidencia de IaaS.
+
+Parameters:
+  MiIpCidr:
+    Type: String
+    Default: ""
+    Description: Tu IP publica en formato CIDR (ej. 190.1.2.3/32) para permitir SSH. Vacio = sin SSH.
+
+  NombreLlave:
+    Type: String
+    Default: ""
+    Description: Nombre del key pair para SSH (opcional).
+
+  TipoInstancia:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+    Description: Tipo de instancia EC2 (t3.micro entra en la capa gratuita).
+
+Conditions:
+  TieneLlave: !Not [!Equals [!Ref NombreLlave, ""]]
+  TieneSsh: !Not [!Equals [!Ref MiIpCidr, ""]]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Handler: app.lambda_handler
+    Timeout: 15
+    MemorySize: 512
+    Architectures:
+      - arm64
+
+Resources:
+
+  # ------------------------------------------------------------------
+  # Base de datos (DynamoDB single-table)
+  # ------------------------------------------------------------------
+  TablaPlataforma:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: plataforma
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+
+  # ------------------------------------------------------------------
+  # Frontend: bucket privado + CloudFront con OAC
+  # ------------------------------------------------------------------
+  BucketFrontend:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "aula-cloud-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  ControlAccesoOrigen:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "oac-${AWS::StackName}"
+        Description: Acceso privado de CloudFront al bucket del frontend
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Distribucion:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "Aula Cloud - ${AWS::StackName}"
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: origen-s3
+            DomainName: !GetAtt BucketFrontend.RegionalDomainName
+            OriginAccessControlId: !GetAtt ControlAccesoOrigen.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        DefaultCacheBehavior:
+          TargetOriginId: origen-s3
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        Restrictions:
+          GeoRestriction:
+            RestrictionType: none
+
+  PoliticaBucketFrontend:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BucketFrontend
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: PermitirSoloCloudFront
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "arn:aws:s3:::${BucketFrontend}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribucion}"
+
+  # ------------------------------------------------------------------
+  # Red e IaaS: VPC con subred publica + EC2 endurecida (IMDSv2 + gp3)
+  # ------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-vpc"
+
+  SubredPublica:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-subred-publica"
+
+  PuertaEnlace:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-igw"
+
+  ConexionPuertaEnlace:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref PuertaEnlace
+
+  TablaRutas:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-rt-publica"
+
+  RutaInternet:
+    Type: AWS::EC2::Route
+    DependsOn: ConexionPuertaEnlace
+    Properties:
+      RouteTableId: !Ref TablaRutas
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref PuertaEnlace
+
+  AsociacionRuta:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubredPublica
+      RouteTableId: !Ref TablaRutas
+
+  GrupoSeguridad:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Permite HTTP publico y SSH solo desde la IP indicada
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - !If
+          - TieneSsh
+          - IpProtocol: tcp
+            FromPort: 22
+            ToPort: 22
+            CidrIp: !Ref MiIpCidr
+          - !Ref "AWS::NoValue"
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+      SecurityGroupEgress:
+        - IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+
+  Instancia:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
+      InstanceType: !Ref TipoInstancia
+      SubnetId: !Ref SubredPublica
+      SecurityGroupIds:
+        - !Ref GrupoSeguridad
+      KeyName: !If [TieneLlave, !Ref NombreLlave, !Ref "AWS::NoValue"]
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 8
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          dnf install -y httpd
+          TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+          AZ=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/placement/availability-zone)
+          IID=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-id)
+          ITYPE=$(curl -s -H "X-aws-ec2-metadata-token: $TOKEN" http://169.254.169.254/latest/meta-data/instance-type)
+          cat > /var/www/html/index.html <<HTML
+          <!DOCTYPE html>
+          <html lang="es">
+          <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Aula Cloud — Nodo IaaS (EC2)</title>
+            <style>
+              * { box-sizing: border-box; margin: 0; }
+              body {
+                font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+                min-height: 100vh;
+                display: grid;
+                place-items: center;
+                padding: 28px;
+                color: #e2e8f0;
+                background:
+                  radial-gradient(800px 400px at 85% 15%, rgba(99,102,241,.35), transparent 60%),
+                  radial-gradient(600px 400px at 10% 90%, rgba(16,185,129,.22), transparent 55%),
+                  linear-gradient(155deg, #070d19 0%, #0f172a 55%, #1e1b4b 100%);
+              }
+              .panel {
+                max-width: 720px; width: 100%;
+                background: rgba(15, 23, 42, 0.78);
+                border: 1px solid rgba(148, 163, 184, 0.2);
+                border-radius: 22px;
+                padding: 34px;
+                box-shadow: 0 24px 50px -20px rgba(0, 0, 0, 0.65);
+              }
+              .badge {
+                display: inline-flex; align-items: center; gap: 8px;
+                padding: 6px 12px; border-radius: 999px;
+                background: rgba(16, 185, 129, 0.15); color: #34d399;
+                font-size: 0.78rem; font-weight: 700; letter-spacing: .04em;
+                text-transform: uppercase;
+              }
+              .dot { width: 8px; height: 8px; border-radius: 50%; background: #10b981; box-shadow: 0 0 10px #10b981; }
+              h1 { font-size: 1.9rem; margin: 16px 0 8px; color: #fff; letter-spacing: -0.02em; }
+              p { color: #94a3b8; line-height: 1.6; }
+              .grid {
+                display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+                gap: 12px; margin: 24px 0;
+              }
+              .item {
+                background: rgba(30, 41, 59, 0.65);
+                border: 1px solid rgba(148, 163, 184, 0.14);
+                border-radius: 14px; padding: 14px 16px;
+              }
+              .item span { display: block; font-size: 0.73rem; color: #94a3b8; text-transform: uppercase; letter-spacing: .06em; }
+              .item strong { display: block; margin-top: 4px; font-size: 0.96rem; color: #f8fafc; font-family: ui-monospace, Consolas, monospace; }
+              .foot { border-top: 1px solid rgba(148, 163, 184, 0.15); padding-top: 16px; font-size: 0.82rem; color: #64748b; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
+              a { color: #818cf8; text-decoration: none; font-weight: 600; }
+            </style>
+          </head>
+          <body>
+            <main class="panel">
+              <span class="badge"><span class="dot"></span> Nodo IaaS Operativo · IMDSv2 Activo</span>
+              <h1>Aula Cloud — Servidor EC2</h1>
+              <p>Componente de Infraestructura como Servicio (Módulo 2) desplegado mediante CloudFormation dentro de una VPC aislada con subred pública e Internet Gateway.</p>
+              <section class="grid">
+                <div class="item"><span>Instancia</span><strong>$IID ($ITYPE)</strong></div>
+                <div class="item"><span>Zona / Red</span><strong>$AZ · 10.0.1.0/24</strong></div>
+                <div class="item"><span>Almacenamiento</span><strong>EBS gp3 · SSE Cifrado</strong></div>
+                <div class="item"><span>Pila IaC</span><strong>${AWS::StackName}</strong></div>
+              </section>
+              <footer class="foot">
+                <span>Cloud Computing · Universidad de Antioquia · 2026</span>
+                <a href="https://${Distribucion.DomainName}">Ir a la aplicación serverless →</a>
+              </footer>
+            </main>
+          </body>
+          </html>
+          HTML
+          systemctl enable --now httpd
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-ec2"
+
+  # ------------------------------------------------------------------
+  # API serverless (una sola funcion enruta todo)
+  # ------------------------------------------------------------------
+  GrupoLogsApi:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-api-logs"
+      RetentionInDays: 14
+
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+          - !Sub "https://${Distribucion.DomainName}"
+          - "http://localhost:5500"
+          - "http://127.0.0.1:5500"
+          - "http://localhost:8000"
+          - "http://localhost:3000"
+        AllowHeaders:
+          - content-type
+          - authorization
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        MaxAge: 3600
+
+  FuncionApi:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-api"
+      CodeUri: ../backend/api/
+      LoggingConfig:
+        LogGroup: !Ref GrupoLogsApi
+      Environment:
+        Variables:
+          TABLA: !Ref TablaPlataforma
+          ORIGEN: !Sub "https://${Distribucion.DomainName}"
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource: !GetAtt TablaPlataforma.Arn
+      Events:
+        RutaRaiz:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /
+            Method: ANY
+        TodasLasRutas:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref Api
+            Path: /{proxy+}
+            Method: ANY
+
+  # ------------------------------------------------------------------
+  # Observabilidad: Alarma y Dashboard en CloudWatch
+  # ------------------------------------------------------------------
+  AlarmaErroresApi:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${AWS::StackName}-errores-api"
+      AlarmDescription: Alerta cuando la funcion Lambda registra errores en una ventana de 5 minutos
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref FuncionApi
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  DashboardObservabilidad:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${AWS::StackName}"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Lambda API — Invocaciones, Errores y Throttles",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 300,
+                "view": "timeSeries",
+                "metrics": [
+                  [ "AWS/Lambda", "Invocations", "FunctionName", "${FuncionApi}", { "label": "Invocaciones" } ],
+                  [ ".", "Errors", ".", ".", { "label": "Errores", "color": "#d62728" } ],
+                  [ ".", "Throttles", ".", ".", { "label": "Throttles", "color": "#ff7f0e" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "Lambda API — Latencia de Ejecución (ms)",
+                "region": "${AWS::Region}",
+                "period": 300,
+                "view": "timeSeries",
+                "metrics": [
+                  [ "AWS/Lambda", "Duration", "FunctionName", "${FuncionApi}", { "stat": "Average", "label": "Promedio (ms)" } ],
+                  [ "...", { "stat": "Maximum", "label": "Máximo (ms)" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "API Gateway — Tráfico HTTP y Códigos de Error",
+                "region": "${AWS::Region}",
+                "stat": "Sum",
+                "period": 300,
+                "view": "timeSeries",
+                "metrics": [
+                  [ "AWS/ApiGateway", "Count", "ApiId", "${Api}", { "label": "Total Peticiones" } ],
+                  [ ".", "4xx", ".", ".", { "label": "Errores 4xx", "color": "#ff7f0e" } ],
+                  [ ".", "5xx", ".", ".", { "label": "Errores 5xx", "color": "#d62728" } ]
+                ]
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "title": "DynamoDB — Latencia por Operación (ms)",
+                "region": "${AWS::Region}",
+                "stat": "Average",
+                "period": 300,
+                "view": "timeSeries",
+                "metrics": [
+                  [ "AWS/DynamoDB", "SuccessfulRequestLatency", "TableName", "${TablaPlataforma}", "Operation", "Query", { "label": "Query" } ],
+                  [ "...", "GetItem", { "label": "GetItem" } ],
+                  [ "...", "PutItem", { "label": "PutItem" } ],
+                  [ "...", "UpdateItem", { "label": "UpdateItem" } ]
+                ]
+              }
+            }
+          ]
+        }
+
+# ----------------------------------------------------------------------
+# Salidas
+# ----------------------------------------------------------------------
+Outputs:
+  ApiUrl:
+    Description: URL base de la API (copiar en frontend/js/config.js)
+    Value: !Sub "https://${Api}.execute-api.${AWS::Region}.amazonaws.com"
+
+  BucketFrontend:
+    Description: Bucket donde se publica el frontend
+    Value: !Ref BucketFrontend
+
+  DistribucionId:
+    Description: ID de la distribucion de CloudFront (para invalidaciones)
+    Value: !GetAtt Distribucion.Id
+
+  UrlSitio:
+    Description: URL publica del sitio (dominio gratuito de CloudFront)
+    Value: !Sub "https://${Distribucion.DomainName}"
+
+  IpInstancia:
+    Description: IP publica de la instancia EC2
+    Value: !GetAtt Instancia.PublicIp
+
+  TablaPlataforma:
+    Description: Nombre de la tabla DynamoDB
+    Value: !Ref TablaPlataforma
+
+  VpcId:
+    Description: ID de la VPC creada
+    Value: !Ref Vpc
+
+  GrupoLogs:
+    Description: Grupo de logs de CloudWatch con retencion de 14 dias
+    Value: !Ref GrupoLogsApi
+
+  DashboardUrl:
+    Description: URL del dashboard de observabilidad en CloudWatch
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards/dashboard/${DashboardObservabilidad}"
